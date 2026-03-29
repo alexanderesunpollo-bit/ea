@@ -1,0 +1,1699 @@
+local npc = script.Parent
+
+--// Services
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+--// Short-hands
+local task_wait = task.wait
+local task_spawn = task.spawn
+local math_random = math.random
+local math_clamp = math.clamp
+local time_now = time
+
+--// Config
+local CONFIG = {
+	DetectionRange = 550,
+	ForgetDistance = 1000,
+
+	BaseWalkSpeed = 11,
+	CombatWalkSpeed = 13,
+	FlankWalkSpeed = 16,
+
+	IdealMinDistance = 16,
+	IdealMaxDistance = 40,
+	PreferredDistance = 40,
+	KnifeDistance = 12,
+	PanicDistance = 8,
+
+	ReloadMinDistance = 18,
+	ReloadMaxDistance = 28,
+
+	FullMag = 4,
+	Pellets = 10,
+	Spread = 6,
+	Range = 260,
+	HitRadius = 0.22,
+
+	ReloadFallback = 1.2,
+	PostReloadRecoverMin = 0.1,
+	PostReloadRecoverMax = 0.2,
+	StabCooldown = 0.55,
+
+	AimBeforeShotMin = 0.12,
+	AimBeforeShotMax = 0.3,
+	ShotCooldownMin = 0.2,
+	ShotCooldownMax = 0.4,
+	AimResetMoveThreshold = 8,
+
+	SuppressionLeadFactor = 0.12,
+
+	FlankRadiusMin = 10,
+	FlankRadiusMax = 20,
+	RepathInterval = 0.35,
+	MoveTimeout = 1.0,
+
+	CoverMinDuration = 0.2,
+	CoverMaxDuration = 0.4,
+	CoverDamageCooldown = 0.8,
+
+	StateTick = 0.10,
+	TargetTick = 0.12,
+
+	StrafeStepMin = 3,
+	StrafeStepMax = 5,
+
+	TracerChance = 0.2,
+
+	TacticalMoveCooldown = 0.22,
+	TacticalGoalTolerance = 5,
+	TacticalGoalHoldTime = 0.45,
+	TacticalArrivalTolerance = 2.5,
+
+	FarShotDistance = 70,
+	MidShotDistance = 28,
+
+	FriendlyNPCNames = {
+		["Replica"] = true,
+		["Bailiff"] = true,
+		["Executioner"] = true,
+	},
+}
+
+--// Core
+local myHuman = npc:WaitForChild("Humanoid")
+local myRoot = npc:WaitForChild("HumanoidRootPart")
+local align = myRoot:FindFirstChild("AlignOrientation")
+
+local rHand = npc:FindFirstChild("RightHand")
+local lHand = npc:FindFirstChild("LeftHand")
+
+local m4 = npc:FindFirstChild("M4")
+local m4Weld = m4 and m4:FindFirstChild("M4 Weld")
+local knife = npc:FindFirstChild("Knife")
+local knifeWeld = knife and knife:FindFirstChild("Knife Weld")
+local aimer = npc:FindFirstChild("Aimer")
+local aimerWeld = aimer and aimer:FindFirstChild("Aimer Weld")
+local barrel = npc:FindFirstChild("Barrel")
+local flashAttachment = barrel and barrel:FindFirstChild("Attachment") and barrel.Attachment:FindFirstChild("Flash")
+
+local myHead = npc:FindFirstChild("Head")
+local hurtSound = myHead and myHead:FindFirstChild("Hurt")
+if hurtSound and not hurtSound:IsA("Sound") then
+	hurtSound = nil
+end
+
+local animator = myHuman:FindFirstChildOfClass("Animator")
+if not animator then
+	animator = Instance.new("Animator")
+	animator.Parent = myHuman
+end
+
+--// State
+local State = {
+	Idle = "Idle",
+	Suppress = "Suppress",
+	Flank = "Flank",
+	Reposition = "Reposition",
+	Melee = "Melee",
+	Reload = "Reload",
+	Enraged = "Enraged",
+	Dead = "Dead",
+}
+
+local currentState = State.Idle
+local currentTarget = nil
+local lastKnownTargetPos = nil
+local dead = false
+
+local mag = CONFIG.FullMag
+local reloading = false
+local reloadQueued = false
+local cancelReloadRequested = false
+local lastReloadFinishTime = 0
+
+local weaponCool = true
+local weaponAimed = false
+local m4Equipped = false
+local knifeEquipped = false
+
+local flankGoal = nil
+local nextRepathTime = 0
+
+local aimStartTime = 0
+local aimRequiredDuration = 0
+local nextAllowedShotTime = 0
+local lastAimPosition = nil
+
+local coverActive = false
+local coverUntil = 0
+local lastDamageTime = 0
+local oldHealth = myHuman.Health
+
+local pathBusy = false
+local movementMode = "None"
+local lastTacticalMoveTime = 0
+local lastTacticalGoal = nil
+local tacticalGoalHoldUntil = 0
+
+--// Enrage phases
+local enraged50 = false
+local enraged20 = false
+local enraging = false
+
+--// Sounds
+local function safeSound(obj, name)
+	if not obj then return nil end
+	local s = obj:FindFirstChild(name)
+	return (s and s:IsA("Sound")) and s or nil
+end
+
+local equipSound = safeSound(m4, "Equip")
+local fireSound = safeSound(m4, "Fire")
+local reloadSound = safeSound(m4, "Reload")
+local knifeEquipSound = safeSound(knife, "EquipSound")
+local knifeAttackSound = safeSound(knife, "AttackSound")
+local knifeStabSound = safeSound(knife, "StabSound")
+
+--// Animations
+local function safeLoadAnim(name)
+	local animObj = npc:FindFirstChild(name)
+	if animObj and animObj:IsA("Animation") then
+		local ok, track = pcall(function()
+			return animator:LoadAnimation(animObj)
+		end)
+		if ok then
+			return track
+		end
+	end
+	return nil
+end
+
+local aimAnimation = safeLoadAnim("Aim")
+local yieldAnimation = safeLoadAnim("Yield")
+local reloadAnimation = safeLoadAnim("Reload")
+local stabAnimation = safeLoadAnim("Stab")
+local fireAnimation = safeLoadAnim("Fire")
+local coverAnimation = safeLoadAnim("Cover")
+local enragedAnimation = safeLoadAnim("Enraged")
+
+if aimAnimation then aimAnimation.Priority = Enum.AnimationPriority.Action end
+if yieldAnimation then yieldAnimation.Priority = Enum.AnimationPriority.Action end
+if reloadAnimation then reloadAnimation.Priority = Enum.AnimationPriority.Action end
+if stabAnimation then stabAnimation.Priority = Enum.AnimationPriority.Action end
+if fireAnimation then fireAnimation.Priority = Enum.AnimationPriority.Action end
+if coverAnimation then coverAnimation.Priority = Enum.AnimationPriority.Action end
+if enragedAnimation then enragedAnimation.Priority = Enum.AnimationPriority.Action end
+
+local function stopTrack(track)
+	if track and track.IsPlaying then
+		pcall(function()
+			track:Stop()
+		end)
+	end
+end
+
+local function playTrack(track)
+	if track and not track.IsPlaying then
+		pcall(function()
+			track:Play()
+		end)
+	end
+end
+
+local function updateAimAnimation()
+	if dead or reloading or enraging then
+		stopTrack(aimAnimation)
+	else
+		playTrack(aimAnimation)
+	end
+end
+
+--// Networking
+do
+	local ok, err = pcall(function()
+		local start = time_now()
+		while myRoot:GetNetworkOwnershipAuto() and time_now() - start < 2 do
+			pcall(function()
+				myRoot:SetNetworkOwner(nil)
+			end)
+			task_wait(0.05)
+		end
+		pcall(function()
+			myRoot:SetNetworkOwner(nil)
+		end)
+	end)
+	if not ok then
+		warn("JudgeAI network ownership fix failed:", err)
+	end
+end
+
+--// Utility
+local function setState(newState)
+	if currentState == newState then return end
+	currentState = newState
+end
+
+local function safeUnit(v)
+	if not v then return nil end
+	local m = v.Magnitude
+	if m <= 0.001 then return nil end
+	return v / m
+end
+
+local function checkDist(a, b)
+	if not a or not b then return math.huge end
+	if not a:IsA("BasePart") or not b:IsA("BasePart") then return math.huge end
+	return (a.Position - b.Position).Magnitude
+end
+
+local function getRoot(model)
+	return model and (model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso")) or nil
+end
+
+local function getHumanoid(model)
+	return model and model:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function getCharacterFromPart(part)
+	if not part then return nil end
+	return part:FindFirstAncestorOfClass("Model")
+end
+
+local function isAliveCharacter(model)
+	local hum = getHumanoid(model)
+	local root = getRoot(model)
+	return hum and root and hum.Health > 0
+end
+
+local function isAliveTarget(part)
+	local model = getCharacterFromPart(part)
+	if not model then return false end
+	local hum = getHumanoid(model)
+	local root = getRoot(model)
+	return hum and root and hum.Health > 0
+end
+
+local function getTargetHumanoid(part)
+	local model = getCharacterFromPart(part)
+	if not model then return nil end
+	return getHumanoid(model)
+end
+
+local function getTargetRoot(part)
+	local model = getCharacterFromPart(part)
+	if not model then return nil end
+	return getRoot(model)
+end
+
+local function isFriendlyNPCModel(model)
+	if not model or model == npc then
+		return true
+	end
+	return CONFIG.FriendlyNPCNames[model.Name] == true
+end
+
+local function isHostileNPCModel(model)
+	if not model or model == npc then
+		return false
+	end
+	if Players:GetPlayerFromCharacter(model) then
+		return false
+	end
+	if not isAliveCharacter(model) then
+		return false
+	end
+	if isFriendlyNPCModel(model) then
+		return false
+	end
+	return true
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Blacklist
+rayParams.FilterDescendantsInstances = {npc}
+rayParams.IgnoreWater = true
+
+local function hasLineOfSight(targetPart)
+	if not targetPart or not barrel then
+		return false
+	end
+
+	local targetRoot = getTargetRoot(targetPart)
+	local realTarget = targetRoot or targetPart
+	if not realTarget then
+		return false
+	end
+
+	local origin = barrel.Position
+	local dir = realTarget.Position - origin
+	local u = safeUnit(dir)
+	if not u then
+		return true
+	end
+
+	local result = workspace:Raycast(origin, u * math.min(CONFIG.Range, dir.Magnitude), rayParams)
+	if not result then
+		return true
+	end
+
+	local hitModel = result.Instance and result.Instance:FindFirstAncestorOfClass("Model")
+	local targetModel = realTarget:FindFirstAncestorOfClass("Model")
+	return hitModel == targetModel
+end
+
+local function getShotProfile(dist)
+	if dist >= CONFIG.FarShotDistance then
+		local cooldownMul = enraged20 and 0.7 or 1
+		return {
+			aimMin = 0.5,
+			aimMax = 0.9,
+			cooldownMin = 0.42 * cooldownMul,
+			cooldownMax = 0.7 * cooldownMul,
+			spreadMultiplier = 0.55,
+			xzOffsetMin = 0,
+			xzOffsetMax = 0,
+			yOffsetMin = 0,
+			yOffsetMax = 1,
+		}
+	elseif dist >= CONFIG.MidShotDistance then
+		local cooldownMul = enraged20 and 0.7 or 1
+		return {
+			aimMin = 0.18,
+			aimMax = 0.35,
+			cooldownMin = 0.22 * cooldownMul,
+			cooldownMax = 0.4 * cooldownMul,
+			spreadMultiplier = 1,
+			xzOffsetMin = 0,
+			xzOffsetMax = 1,
+			yOffsetMin = 0,
+			yOffsetMax = 2,
+		}
+	else
+		local cooldownMul = enraged20 and 0.65 or 1
+		return {
+			aimMin = enraged20 and 0.05 or 0.08,
+			aimMax = enraged20 and 0.12 or 0.16,
+			cooldownMin = 0.14 * cooldownMul,
+			cooldownMax = 0.25 * cooldownMul,
+			spreadMultiplier = 1.2,
+			xzOffsetMin = 0,
+			xzOffsetMax = 2,
+			yOffsetMin = 0,
+			yOffsetMax = 2,
+		}
+	end
+end
+
+local function resetAimTimer(dist)
+	dist = dist or CONFIG.PreferredDistance
+	local profile = getShotProfile(dist)
+	aimStartTime = time_now()
+	aimRequiredDuration = math.random() * (profile.aimMax - profile.aimMin) + profile.aimMin
+end
+
+local function stopTacticalMovement()
+	if movementMode == "Tactical" then
+		movementMode = "None"
+		lastTacticalGoal = nil
+		tacticalGoalHoldUntil = 0
+	end
+end
+
+local function tacticalMoveTo(position)
+	if movementMode == "Path" then
+		return
+	end
+	if not position then
+		return
+	end
+
+	local now = time_now()
+
+	if lastTacticalGoal then
+		local sameGoal = (lastTacticalGoal - position).Magnitude < CONFIG.TacticalGoalTolerance
+		local stillWalkingToIt = (myRoot.Position - lastTacticalGoal).Magnitude > CONFIG.TacticalArrivalTolerance
+
+		if sameGoal and stillWalkingToIt and now < tacticalGoalHoldUntil then
+			return
+		end
+	end
+
+	if now - lastTacticalMoveTime < CONFIG.TacticalMoveCooldown then
+		return
+	end
+
+	movementMode = "Tactical"
+	lastTacticalMoveTime = now
+	lastTacticalGoal = position
+	tacticalGoalHoldUntil = now + CONFIG.TacticalGoalHoldTime
+
+	myHuman:MoveTo(position)
+end
+
+local function tacticalPushForward()
+	if movementMode == "Path" then
+		return
+	end
+
+	local sideDir = (math_random(0, 1) == 0) and -1 or 1
+	local side = myRoot.CFrame.RightVector * sideDir * math_random(1, 3)
+	local forward = myRoot.CFrame.LookVector * math_random(4, 6)
+	tacticalMoveTo(myRoot.Position + forward + side)
+end
+
+local function tacticalHoldDistance(targetPos, distance)
+	local away = safeUnit(myRoot.Position - targetPos)
+	if not away then
+		return
+	end
+
+	local sideDir = (math_random(0, 1) == 0) and -1 or 1
+	local side = myRoot.CFrame.RightVector * sideDir * math_random(2, 4)
+	local retreat = away * distance
+	tacticalMoveTo(myRoot.Position + retreat + side)
+end
+
+local function tacticalStrafeAtDistance()
+	if movementMode == "Path" then
+		return
+	end
+
+	local sideDir = (math_random(0, 1) == 0) and -1 or 1
+	local side = myRoot.CFrame.RightVector * sideDir * math_random(CONFIG.StrafeStepMin, CONFIG.StrafeStepMax)
+	tacticalMoveTo(myRoot.Position + side)
+end
+
+local function tacticalReloadSpacing(targetPos)
+	if movementMode == "Path" then
+		return
+	end
+	if not targetPos then
+		return
+	end
+
+	local dist = (myRoot.Position - targetPos).Magnitude
+	local toTarget = safeUnit(targetPos - myRoot.Position)
+	if not toTarget then
+		return
+	end
+
+	local sideDir = (math_random(0, 1) == 0) and -1 or 1
+	local side = myRoot.CFrame.RightVector * sideDir * math_random(1, 3)
+
+	if dist < CONFIG.ReloadMinDistance then
+		local away = -toTarget
+		local retreatStrength
+
+		if dist <= CONFIG.PanicDistance then
+			retreatStrength = math_random(6, 8)
+		else
+			retreatStrength = math_random(3, 5)
+		end
+
+		tacticalMoveTo(myRoot.Position + away * retreatStrength + side)
+	elseif dist > CONFIG.ReloadMaxDistance then
+		local approachStrength = math_random(3, 5)
+		tacticalMoveTo(myRoot.Position + toTarget * approachStrength + side)
+	else
+		stopTacticalMovement()
+	end
+end
+
+--// Cover
+local function enterCover()
+	if dead or reloading or enraging then return end
+	if not weaponAimed then return end
+	if currentState == State.Melee or currentState == State.Reload or currentState == State.Dead or currentState == State.Enraged then
+		return
+	end
+
+	coverActive = true
+	coverUntil = time_now() + (math.random() * (CONFIG.CoverMaxDuration - CONFIG.CoverMinDuration) + CONFIG.CoverMinDuration)
+
+	if currentState ~= State.Reload and currentState ~= State.Dead and currentState ~= State.Enraged then
+		playTrack(coverAnimation)
+	end
+end
+
+local function exitCover()
+	if not coverActive then return end
+	coverActive = false
+
+	stopTrack(coverAnimation)
+
+	resetAimTimer(CONFIG.PreferredDistance)
+	nextAllowedShotTime = math.max(nextAllowedShotTime, time_now() + 0.15)
+
+	updateAimAnimation()
+end
+
+local function updateCover()
+	if coverActive and time_now() >= coverUntil then
+		exitCover()
+	end
+end
+
+local function playFireAnim()
+	if fireAnimation then
+		pcall(function()
+			fireAnimation:Play()
+		end)
+
+		task_spawn(function()
+			task_wait(0.12)
+			stopTrack(fireAnimation)
+		end)
+	end
+end
+
+--// Weapons
+local function yieldKnife()
+	if not knifeEquipped then return end
+	knifeEquipped = false
+
+	if knifeWeld and knife then
+		knifeWeld.Part0 = nil
+		pcall(function()
+			knife.CFrame = myRoot.CFrame * CFrame.new(-1, -1, 0.5) * CFrame.Angles(math.rad(-65), 0, math.rad(180))
+		end)
+		knifeWeld.Part0 = myRoot
+	end
+end
+
+local function yieldM4()
+	myHuman.AutoRotate = true
+
+	if align then
+		align.Enabled = false
+		align.MaxTorque = 0
+	end
+
+	exitCover()
+
+	if weaponAimed then
+		weaponAimed = false
+	end
+
+	if m4Equipped then
+		m4Equipped = false
+		stopTrack(yieldAnimation)
+
+		if m4Weld and m4 then
+			m4Weld.Part0 = nil
+			pcall(function()
+				m4.CFrame = myRoot.CFrame * CFrame.new(0, 0, 0.6) * CFrame.Angles(math.rad(-90), math.rad(-60), math.rad(90))
+			end)
+			m4Weld.Part0 = myRoot
+		end
+	end
+
+	updateAimAnimation()
+end
+
+local function drawM4()
+	yieldKnife()
+	if m4Equipped then
+		updateAimAnimation()
+		return
+	end
+
+	m4Equipped = true
+
+	if equipSound then
+		pcall(function()
+			equipSound:Play()
+		end)
+	end
+
+	playTrack(yieldAnimation)
+	task_spawn(function()
+		task_wait(0.25)
+		stopTrack(yieldAnimation)
+	end)
+
+	if m4 and m4Weld and rHand and m4:FindFirstChild("HandleAttachment") then
+		local handleAttachmentOffset = m4.HandleAttachment.CFrame
+		m4Weld.Part0 = nil
+
+		if rHand:FindFirstChild("RightGripAttachment") then
+			m4.CFrame = rHand.RightGripAttachment.WorldCFrame * CFrame.Angles(math.rad(-90), 0, 0) * handleAttachmentOffset:Inverse()
+		else
+			m4.CFrame = rHand.CFrame * CFrame.Angles(math.rad(-90), 0, 0) * handleAttachmentOffset:Inverse()
+		end
+
+		m4Weld.Part0 = rHand
+	end
+
+	updateAimAnimation()
+end
+
+local function drawKnife()
+	yieldM4()
+	if knifeEquipped then return end
+
+	knifeEquipped = true
+
+	if knifeEquipSound then
+		pcall(function()
+			knifeEquipSound:Play()
+		end)
+	end
+
+	if knifeWeld and knife and rHand then
+		knifeWeld.Part0 = nil
+		pcall(function()
+			knife.CFrame = rHand.CFrame * CFrame.new(0, 0, -1) * CFrame.Angles(math.rad(90), math.rad(180), math.rad(180))
+		end)
+		knifeWeld.Part0 = rHand
+	end
+end
+
+--// Aiming
+local function faceWorldPosition(worldPos)
+	if not worldPos then return end
+
+	myHuman.AutoRotate = false
+
+	if align then
+		align.Enabled = true
+		align.LookAtPosition = worldPos
+		align.MaxTorque = math.huge
+	end
+
+	updateAimAnimation()
+end
+
+local function aimAtWorldPosition(worldPos)
+	if not aimer or not aimerWeld or not worldPos then return end
+
+	drawM4()
+	myHuman.AutoRotate = false
+	weaponAimed = true
+
+	if align then
+		align.Enabled = true
+		align.LookAtPosition = worldPos
+		align.MaxTorque = math.huge
+	end
+
+	updateAimAnimation()
+
+	local origin = aimer.Position
+	local okAim, aimCFrame = pcall(function()
+		return CFrame.new(origin, worldPos)
+	end)
+	if not okAim then return end
+
+	local okC0, newC0 = pcall(function()
+		local base = aimCFrame - aimCFrame.Position
+		local rootRot = myRoot.CFrame - myRoot.Position
+		local tmp = CFrame.new(0, 0.5, 0) * rootRot:Inverse() * base
+		local x = select(1, tmp:ToEulerAnglesXYZ())
+		x = math_clamp(x, -0.9, 0.9)
+		return CFrame.new(0, 0.5, 0) * CFrame.fromEulerAnglesXYZ(x, 0, 0)
+	end)
+
+	if okC0 and newC0 then
+		local currentLook = aimerWeld.C0 and aimerWeld.C0.LookVector or Vector3.zero
+		local lookDiff = (newC0.LookVector - currentLook).Magnitude
+		local tweenTime = math_clamp(lookDiff * 0.14, 0.03, 0.18)
+
+		pcall(function()
+			TweenService:Create(aimerWeld, TweenInfo.new(tweenTime), {C0 = newC0}):Play()
+		end)
+	end
+end
+
+local function clearAim()
+	exitCover()
+
+	weaponAimed = false
+	myHuman.AutoRotate = true
+
+	if align then
+		align.Enabled = false
+		align.MaxTorque = 0
+	end
+
+	if aimerWeld then
+		local restingC0 = CFrame.new(0, 0.5, 0) * CFrame.Angles(-0.5, 0, 0)
+		local currentLook = aimerWeld.C0 and aimerWeld.C0.LookVector or Vector3.zero
+		local lookDiff = (restingC0.LookVector - currentLook).Magnitude
+		local tweenTime = math_clamp(lookDiff * 0.12, 0.03, 0.15)
+
+		pcall(function()
+			TweenService:Create(aimerWeld, TweenInfo.new(tweenTime), {C0 = restingC0}):Play()
+		end)
+	end
+
+	updateAimAnimation()
+end
+
+--// Tracer
+local function createTracer(originPos, hitPos)
+	local direction = hitPos - originPos
+	local dist = direction.Magnitude
+	if dist <= 0.001 then return end
+
+	local beam = Instance.new("Part")
+	beam.Anchored = true
+	beam.CanCollide = false
+	beam.Material = Enum.Material.Neon
+	beam.Size = Vector3.new(0.08, 0.08, math_clamp(dist, 0.1, 200))
+	beam.CFrame = CFrame.new(originPos:Lerp(hitPos, 0.5), hitPos) * CFrame.new(0, 0, -dist * 0.5)
+	beam.Color = Color3.fromRGB(255, 200, 0)
+	beam.Parent = workspace
+	Debris:AddItem(beam, 0.05)
+end
+
+--// Aim helpers
+local function getAimPoint(targetPart, dist)
+	if not targetPart then
+		return nil
+	end
+
+	local root = getTargetRoot(targetPart)
+	if not root then
+		return targetPart.Position
+	end
+
+	dist = dist or checkDist(myRoot, root)
+	local profile = getShotProfile(dist)
+
+	local velocity = root.AssemblyLinearVelocity or Vector3.zero
+	local leadScale
+	if dist >= CONFIG.FarShotDistance then
+		leadScale = 0.16
+	elseif dist >= CONFIG.MidShotDistance then
+		leadScale = 0.1
+	else
+		leadScale = 0.06
+	end
+
+	local lead = velocity * leadScale
+
+	local function signedRand(minVal, maxVal)
+		if maxVal <= 0 then
+			return 0
+		end
+		local value = math_random(minVal, maxVal)
+		return (math_random(0, 1) == 0) and -value or value
+	end
+
+	return root.Position
+		+ Vector3.new(
+			signedRand(profile.xzOffsetMin, profile.xzOffsetMax),
+			math_random(profile.yOffsetMin, profile.yOffsetMax),
+			signedRand(profile.xzOffsetMin, profile.xzOffsetMax)
+		)
+		+ lead
+end
+
+local function castPellet(origin, dir)
+	local result = workspace:Spherecast(origin, CONFIG.HitRadius, dir * CONFIG.Range, rayParams)
+	if result then
+		return result, result.Position
+	end
+	return nil, origin + dir * CONFIG.Range
+end
+
+local function canMeleeTarget(targetPart)
+	if not targetPart or not isAliveTarget(targetPart) then
+		return false
+	end
+
+	local targetRoot = getTargetRoot(targetPart)
+	if not targetRoot then
+		return false
+	end
+
+	local dist = (myRoot.Position - targetRoot.Position).Magnitude
+	if dist > CONFIG.KnifeDistance + 1 then
+		return false
+	end
+
+	local meleeParams = RaycastParams.new()
+	meleeParams.FilterType = Enum.RaycastFilterType.Blacklist
+	meleeParams.FilterDescendantsInstances = {npc}
+	meleeParams.IgnoreWater = true
+
+	local origin = (myHead and myHead.Position) or myRoot.Position
+	local dir = targetRoot.Position - origin
+	local hit = workspace:Raycast(origin, dir, meleeParams)
+
+	if not hit then
+		return true
+	end
+
+	local hitModel = hit.Instance and hit.Instance:FindFirstAncestorOfClass("Model")
+	local targetModel = targetRoot:FindFirstAncestorOfClass("Model")
+	return hitModel == targetModel
+end
+
+--// Combat
+local function interruptReloadForMelee()
+	if not reloading then
+		return
+	end
+
+	cancelReloadRequested = true
+	reloadQueued = false
+	stopTrack(reloadAnimation)
+	reloading = false
+	updateAimAnimation()
+end
+
+local function triggerEnrage()
+	if enraging or dead then return end
+
+	enraging = true
+	setState(State.Enraged)
+	updateAimAnimation()
+
+	stopTacticalMovement()
+	clearAim()
+	yieldKnife()
+	yieldM4()
+
+	local finished = false
+	local fallbackTime = 0.8
+
+	if enragedAnimation then
+		playTrack(enragedAnimation)
+
+		local conn = enragedAnimation.Stopped:Connect(function()
+			finished = true
+		end)
+
+		local start = time_now()
+		while not finished and not dead do
+			if time_now() - start > math.max(enragedAnimation.Length, fallbackTime) then
+				break
+			end
+			task_wait(0.05)
+		end
+
+		if conn then
+			conn:Disconnect()
+		end
+	else
+		task_wait(fallbackTime)
+	end
+
+	stopTrack(enragedAnimation)
+	enraging = false
+	updateAimAnimation()
+end
+
+local function reloadWeapon()
+	if reloading or dead or myHuman.Health <= 0 then return false end
+	if mag >= CONFIG.FullMag then
+		reloadQueued = false
+		return false
+	end
+
+	reloading = true
+	reloadQueued = false
+	cancelReloadRequested = false
+	setState(State.Reload)
+	updateAimAnimation()
+
+	exitCover()
+	movementMode = "None"
+
+	if weaponAimed then
+		weaponAimed = false
+	end
+
+	if reloadSound then
+		pcall(function()
+			reloadSound:Play()
+		end)
+	end
+
+	yieldM4()
+
+	if m4Weld and m4 and lHand then
+		m4Weld.Part0 = nil
+		pcall(function()
+			m4.CFrame = lHand.CFrame * CFrame.Angles(math.rad(90), 0, 0)
+		end)
+		m4Weld.Part0 = lHand
+	end
+
+	local interrupted = false
+
+	if reloadAnimation then
+		playTrack(reloadAnimation)
+
+		local finished = false
+		local conn = reloadAnimation.Stopped:Connect(function()
+			finished = true
+		end)
+
+		local length = reloadAnimation.Length
+		if length <= 0 then
+			length = CONFIG.ReloadFallback
+		end
+
+		local start = time_now()
+		while time_now() - start < math.max(length, CONFIG.ReloadFallback) do
+			if dead or myHuman.Health <= 0 then break end
+			if cancelReloadRequested then
+				interrupted = true
+				break
+			end
+			if finished then break end
+			task_wait(0.05)
+		end
+
+		if conn then
+			conn:Disconnect()
+		end
+	else
+		local start = time_now()
+		while time_now() - start < CONFIG.ReloadFallback do
+			if dead or myHuman.Health <= 0 then break end
+			if cancelReloadRequested then
+				interrupted = true
+				break
+			end
+			task_wait(0.05)
+		end
+	end
+
+	stopTrack(reloadAnimation)
+
+	if dead or myHuman.Health <= 0 then
+		reloading = false
+		cancelReloadRequested = false
+		updateAimAnimation()
+		return false
+	end
+
+	if interrupted then
+		reloading = false
+		cancelReloadRequested = false
+		updateAimAnimation()
+		return false
+	end
+
+	mag = CONFIG.FullMag
+	reloading = false
+	cancelReloadRequested = false
+	lastReloadFinishTime = time_now()
+	nextAllowedShotTime = time_now() + (math.random() * (CONFIG.PostReloadRecoverMax - CONFIG.PostReloadRecoverMin) + CONFIG.PostReloadRecoverMin)
+	resetAimTimer(CONFIG.PreferredDistance)
+
+	drawM4()
+	updateAimAnimation()
+	return true
+end
+
+local function fireSingleAt(worldPos, dist)
+	if dead or myHuman.Health <= 0 then return false end
+	if coverActive then return false end
+	if not weaponCool or reloading then return false end
+	if not barrel or not aimer then return false end
+	if not worldPos then return false end
+
+	if mag <= 0 then
+		if not reloadQueued then
+			reloadQueued = true
+			task_spawn(reloadWeapon)
+		end
+		return false
+	end
+
+	dist = dist or CONFIG.PreferredDistance
+	local profile = getShotProfile(dist)
+
+	weaponCool = false
+	mag -= 1
+
+	playFireAnim()
+
+	if flashAttachment and flashAttachment.Parent then
+		pcall(function()
+			flashAttachment:Emit(1)
+		end)
+	end
+
+	local light = Instance.new("PointLight")
+	light.Brightness = 3
+	light.Range = 8
+	light.Parent = barrel
+	Debris:AddItem(light, 0.08)
+
+	if fireSound then
+		pcall(function()
+			fireSound:Play()
+		end)
+	end
+
+	local origin = barrel.Position
+	local baseDir = safeUnit(worldPos - origin) or aimer.CFrame.LookVector
+	local spreadScaled = math.max(0.01, CONFIG.Spread * profile.spreadMultiplier)
+
+	for _ = 1, CONFIG.Pellets do
+		local spread = Vector3.new(
+			math_random(-spreadScaled * 100, spreadScaled * 100) / 10000,
+			math_random(-spreadScaled * 100, spreadScaled * 100) / 10000,
+			math_random(-spreadScaled * 100, spreadScaled * 100) / 10000
+		)
+
+		local dir = safeUnit(baseDir + spread)
+		if dir then
+			local result, hitPos = castPellet(origin, dir)
+
+			if result and result.Instance then
+				local hitPart = result.Instance
+				local char = hitPart:FindFirstAncestorOfClass("Model")
+
+				if char and char ~= npc then
+					local human = char:FindFirstChildOfClass("Humanoid")
+					local root = getRoot(char)
+
+					if human and root and human.Health > 0 then
+						local dmg = 6
+						if hitPart.Name == "Head" then
+							dmg *= 2
+						end
+						pcall(function()
+							human:TakeDamage(dmg)
+						end)
+					end
+				end
+			end
+
+			if math.random() < CONFIG.TracerChance then
+				createTracer(origin, hitPos)
+			end
+		end
+	end
+
+	task_spawn(function()
+		task_wait(0.08)
+		weaponCool = true
+	end)
+
+	nextAllowedShotTime = time_now() + (math.random() * (profile.cooldownMax - profile.cooldownMin) + profile.cooldownMin)
+	resetAimTimer(dist)
+
+	if mag <= 0 and not reloading and not reloadQueued then
+		reloadQueued = true
+		task_spawn(reloadWeapon)
+	end
+
+	return true
+end
+
+local function stabTarget(targetPart)
+	if dead or myHuman.Health <= 0 then return end
+	if not weaponCool then return end
+	if not canMeleeTarget(targetPart) then return end
+
+	local hum = getTargetHumanoid(targetPart)
+	if not hum or hum.Health <= 0 then return end
+
+	weaponCool = false
+
+	if knifeStabSound then
+		pcall(function()
+			knifeStabSound:Play()
+		end)
+	end
+
+	if knifeAttackSound then
+		pcall(function()
+			knifeAttackSound:Play()
+		end)
+	end
+
+	playTrack(stabAnimation)
+
+	pcall(function()
+		hum:TakeDamage(math_random(30, 50))
+	end)
+
+	task_spawn(function()
+		task_wait(CONFIG.StabCooldown)
+		weaponCool = true
+	end)
+end
+
+--// Targeting
+local function findBestTarget()
+	local nearestRoot = nil
+	local nearestDist = CONFIG.DetectionRange
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		local character = player.Character
+		if isAliveCharacter(character) then
+			local root = getRoot(character)
+			if root then
+				local dist = checkDist(myRoot, root)
+				if dist < nearestDist then
+					nearestRoot = root
+					nearestDist = dist
+				end
+			end
+		end
+	end
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Model") and desc ~= npc and isHostileNPCModel(desc) then
+			local root = getRoot(desc)
+			if root then
+				local dist = checkDist(myRoot, root)
+				if dist < nearestDist then
+					nearestRoot = root
+					nearestDist = dist
+				end
+			end
+		end
+	end
+
+	currentTarget = nearestRoot
+	if currentTarget then
+		lastKnownTargetPos = currentTarget.Position
+	end
+end
+
+--// Movement helpers
+local function moveToWithTimeout(position, timeout)
+	myHuman:MoveTo(position)
+
+	local finished = false
+	local success = false
+	local conn = myHuman.MoveToFinished:Connect(function(ok)
+		finished = true
+		success = ok
+	end)
+
+	local start = time_now()
+	while time_now() - start < timeout do
+		if dead or myHuman.Health <= 0 then break end
+		if finished then break end
+		task_wait(0.05)
+	end
+
+	if conn then
+		conn:Disconnect()
+	end
+
+	return finished and success
+end
+
+local function computePathTo(goal)
+	local path = PathfindingService:CreatePath({
+		AgentCanJump = true,
+		AgentRadius = 2,
+		AgentHeight = 5
+	})
+
+	local ok = pcall(function()
+		path:ComputeAsync(myRoot.Position, goal)
+	end)
+
+	if not ok or path.Status ~= Enum.PathStatus.Success then
+		return nil
+	end
+
+	return path
+end
+
+local function pathToPosition(goal)
+	if pathBusy or dead then
+		return false
+	end
+
+	pathBusy = true
+	movementMode = "Path"
+	lastTacticalGoal = nil
+	tacticalGoalHoldUntil = 0
+
+	local path = computePathTo(goal)
+	if not path then
+		pathBusy = false
+		movementMode = "None"
+		return false
+	end
+
+	for _, wp in ipairs(path:GetWaypoints()) do
+		if dead or myHuman.Health <= 0 then break end
+		if currentState == State.Dead then break end
+		if coverActive then break end
+		if currentState == State.Enraged then break end
+
+		if wp.Action == Enum.PathWaypointAction.Jump then
+			myHuman.Jump = true
+		end
+
+		moveToWithTimeout(wp.Position, CONFIG.MoveTimeout)
+
+		if (myRoot.Position - goal).Magnitude < 5 then
+			break
+		end
+	end
+
+	pathBusy = false
+	if movementMode == "Path" then
+		movementMode = "None"
+	end
+	lastTacticalGoal = nil
+	tacticalGoalHoldUntil = 0
+	return true
+end
+
+local function requestPath(goal)
+	if pathBusy or dead then
+		return false
+	end
+
+	task_spawn(function()
+		pathToPosition(goal)
+	end)
+	return true
+end
+
+local function requestFlank()
+	if not currentTarget then return end
+
+	local targetPos = currentTarget.Position
+	local toTarget = safeUnit(targetPos - myRoot.Position) or myRoot.CFrame.LookVector
+	local right = Vector3.new(-toTarget.Z, 0, toTarget.X)
+	local side = (math_random(0, 1) == 0) and -1 or 1
+
+	local sideOffset = right * side * math_random(CONFIG.FlankRadiusMin, CONFIG.FlankRadiusMax)
+	local forwardOffset = toTarget * math_random(6, 12)
+
+	flankGoal = targetPos + sideOffset + forwardOffset
+	flankGoal = Vector3.new(flankGoal.X, myRoot.Position.Y, flankGoal.Z)
+
+	nextRepathTime = time_now() + CONFIG.RepathInterval
+	requestPath(flankGoal)
+end
+
+--// Decision
+local function updateTargetKnowledge()
+	if currentTarget and isAliveTarget(currentTarget) then
+		lastKnownTargetPos = currentTarget.Position
+	else
+		currentTarget = nil
+	end
+
+	if not currentTarget then
+		findBestTarget()
+	end
+
+	if currentTarget and isAliveTarget(currentTarget) then
+		local dist = checkDist(myRoot, currentTarget)
+		if dist > CONFIG.ForgetDistance then
+			currentTarget = nil
+		end
+	end
+end
+
+local function chooseState()
+	if dead or myHuman.Health <= 0 then
+		return State.Dead
+	end
+
+	if enraging then
+		return State.Enraged
+	end
+
+	if currentTarget and isAliveTarget(currentTarget) then
+		local dist = checkDist(myRoot, currentTarget)
+		local visible = hasLineOfSight(currentTarget)
+
+		if dist <= CONFIG.KnifeDistance and canMeleeTarget(currentTarget) then
+			if enraged20 then
+				if math_random() < 0.75 then
+					return State.Melee
+				end
+			else
+				return State.Melee
+			end
+		end
+
+		if reloading then
+			return State.Reload
+		end
+
+		if mag <= 0 then
+			return State.Reload
+		elseif not visible then
+			return State.Flank
+		else
+			return State.Suppress
+		end
+	end
+
+	if reloading then
+		return State.Reload
+	end
+
+	if lastKnownTargetPos and (myRoot.Position - lastKnownTargetPos).Magnitude > 8 then
+		return State.Flank
+	end
+
+	return State.Idle
+end
+
+local function runIdleState()
+	stopTacticalMovement()
+	clearAim()
+	yieldM4()
+	yieldKnife()
+	myHuman.WalkSpeed = CONFIG.BaseWalkSpeed
+	lastAimPosition = nil
+end
+
+local function runReloadState()
+	myHuman.WalkSpeed = enraged50 and (CONFIG.CombatWalkSpeed + 1) or CONFIG.CombatWalkSpeed
+
+	if currentTarget and isAliveTarget(currentTarget) then
+		faceWorldPosition(currentTarget.Position)
+	end
+
+	updateAimAnimation()
+
+	if reloading then
+		if currentTarget and isAliveTarget(currentTarget) and not pathBusy then
+			tacticalReloadSpacing(currentTarget.Position)
+		else
+			stopTacticalMovement()
+		end
+		return
+	end
+
+	if mag >= CONFIG.FullMag then
+		stopTacticalMovement()
+		return
+	end
+
+	if not reloadQueued and time_now() - lastReloadFinishTime > 0.15 then
+		reloadQueued = true
+		task_spawn(reloadWeapon)
+	end
+end
+
+local function runMeleeState()
+	if not currentTarget or not isAliveTarget(currentTarget) then
+		return
+	end
+
+	if reloading then
+		interruptReloadForMelee()
+	end
+
+	stopTacticalMovement()
+	drawKnife()
+	clearAim()
+	myHuman.WalkSpeed = enraged20 and (CONFIG.FlankWalkSpeed + 2) or CONFIG.FlankWalkSpeed
+	tacticalMoveTo(currentTarget.Position)
+
+	if canMeleeTarget(currentTarget) then
+		stabTarget(currentTarget)
+	end
+end
+
+local function runSuppressState()
+	if not currentTarget or not isAliveTarget(currentTarget) then
+		return
+	end
+
+	drawM4()
+	myHuman.WalkSpeed = enraged50 and (CONFIG.CombatWalkSpeed + 2) or CONFIG.CombatWalkSpeed
+
+	local targetPos = currentTarget.Position
+	local dist = checkDist(myRoot, currentTarget)
+	local visible = hasLineOfSight(currentTarget)
+
+	aimAtWorldPosition(targetPos)
+
+	if coverActive then
+		return
+	end
+
+	if not lastAimPosition then
+		lastAimPosition = targetPos
+		resetAimTimer(dist)
+	end
+
+	if (targetPos - lastAimPosition).Magnitude > CONFIG.AimResetMoveThreshold then
+		lastAimPosition = targetPos
+		resetAimTimer(dist)
+	end
+
+	if not visible then
+		return
+	end
+
+	if dist <= CONFIG.KnifeDistance and canMeleeTarget(currentTarget) then
+		return
+	end
+
+	if mag > 0 and time_now() >= nextAllowedShotTime and time_now() - aimStartTime >= aimRequiredDuration then
+		local directAimPos = getAimPoint(currentTarget, dist)
+		fireSingleAt(directAimPos, dist)
+	end
+
+	if reloading or pathBusy then
+		return
+	end
+
+	if dist <= CONFIG.PanicDistance then
+		tacticalHoldDistance(targetPos, enraged50 and math_random(3, 5) or math_random(4, 6))
+	elseif dist < CONFIG.IdealMinDistance then
+		tacticalHoldDistance(targetPos, enraged50 and math_random(1, 3) or math_random(2, 4))
+	elseif dist <= CONFIG.PreferredDistance then
+		tacticalStrafeAtDistance()
+	elseif dist <= CONFIG.IdealMaxDistance then
+		tacticalPushForward()
+	else
+		tacticalPushForward()
+	end
+end
+
+local function runFlankState()
+	drawM4()
+	myHuman.WalkSpeed = enraged50 and (CONFIG.FlankWalkSpeed + 2) or CONFIG.FlankWalkSpeed
+
+	local targetPos = currentTarget and currentTarget.Position or lastKnownTargetPos
+	if not targetPos then
+		return
+	end
+
+	aimAtWorldPosition(targetPos)
+
+	if coverActive then
+		return
+	end
+
+	if currentTarget and isAliveTarget(currentTarget) then
+		local dist = checkDist(myRoot, currentTarget)
+		local visible = hasLineOfSight(currentTarget)
+
+		if dist <= CONFIG.KnifeDistance and canMeleeTarget(currentTarget) then
+			return
+		end
+
+		if visible then
+			return
+		end
+	end
+
+	if time_now() >= nextRepathTime and not pathBusy then
+		nextRepathTime = time_now() + (enraged50 and 0.22 or CONFIG.RepathInterval)
+
+		if currentTarget then
+			requestFlank()
+		elseif lastKnownTargetPos then
+			requestPath(lastKnownTargetPos)
+		end
+	end
+end
+
+local function runRepositionState()
+	if not currentTarget or not isAliveTarget(currentTarget) then
+		return
+	end
+
+	drawM4()
+	myHuman.WalkSpeed = enraged50 and (CONFIG.CombatWalkSpeed + 2) or CONFIG.CombatWalkSpeed
+
+	local targetPos = currentTarget.Position
+	local dist = checkDist(myRoot, currentTarget)
+	local visible = hasLineOfSight(currentTarget)
+
+	aimAtWorldPosition(targetPos)
+
+	if coverActive then
+		return
+	end
+
+	if not visible then
+		return
+	end
+
+	if mag > 0 and time_now() >= nextAllowedShotTime and time_now() - aimStartTime >= aimRequiredDuration then
+		local directAimPos = getAimPoint(currentTarget, dist)
+		fireSingleAt(directAimPos, dist)
+	end
+
+	if reloading or pathBusy then
+		return
+	end
+
+	if dist < CONFIG.PreferredDistance then
+		tacticalHoldDistance(targetPos, enraged50 and math_random(1, 3) or math_random(2, 4))
+	else
+		tacticalPushForward()
+	end
+end
+
+local function runEnragedState()
+	stopTacticalMovement()
+	myHuman.WalkSpeed = 0
+end
+
+--// Master loops
+local function targetLoop()
+	resetAimTimer(CONFIG.PreferredDistance)
+	nextAllowedShotTime = time_now() + 0.35
+
+	while myHuman.Health > 0 and not dead do
+		local ok, err = pcall(function()
+			updateTargetKnowledge()
+			setState(chooseState())
+		end)
+
+		if not ok then
+			warn("JudgeAI targetLoop error:", err)
+		end
+
+		task_wait(CONFIG.TargetTick)
+	end
+end
+
+local function stateLoop()
+	while myHuman.Health > 0 and not dead do
+		local ok, err = pcall(function()
+			updateCover()
+			updateAimAnimation()
+
+			if currentState == State.Idle then
+				runIdleState()
+			elseif currentState == State.Suppress then
+				runSuppressState()
+			elseif currentState == State.Flank then
+				runFlankState()
+			elseif currentState == State.Reposition then
+				runRepositionState()
+			elseif currentState == State.Melee then
+				runMeleeState()
+			elseif currentState == State.Reload then
+				runReloadState()
+			elseif currentState == State.Enraged then
+				runEnragedState()
+			end
+		end)
+
+		if not ok then
+			warn("JudgeAI stateLoop error:", err)
+		end
+
+		task_wait(CONFIG.StateTick)
+	end
+end
+
+--// Death
+local function onDied()
+	if dead then return end
+	dead = true
+	setState(State.Dead)
+
+	exitCover()
+	clearAim()
+	yieldM4()
+	yieldKnife()
+	stopTacticalMovement()
+	updateAimAnimation()
+
+	for _, obj in ipairs(npc:GetDescendants()) do
+		if obj:IsA("BallSocketConstraint") then
+			obj.Enabled = true
+		elseif obj:IsA("BasePart") then
+			if obj.Name == "HumanoidRootPart" then
+				obj.CanCollide = false
+			elseif obj ~= aimer then
+				obj.CanCollide = false
+			end
+		elseif obj:IsA("Motor6D") then
+			pcall(function()
+				obj:Destroy()
+			end)
+		end
+	end
+end
+
+myHuman.Died:Connect(function()
+	task_spawn(onDied)
+end)
+
+--// Hurt sound + reactive cover + enrage phases
+local soundSpeeds = {0.5, 0.6, 0.7, 0.4, 0.55}
+
+myHuman.HealthChanged:Connect(function(health)
+	local maxHealth = myHuman.MaxHealth > 0 and myHuman.MaxHealth or 1
+	local hpPercent = health / maxHealth
+
+	if hpPercent <= 0.5 and not enraged50 then
+		enraged50 = true
+		task_spawn(triggerEnrage)
+	end
+
+	if hpPercent <= 0.2 and not enraged20 then
+		enraged20 = true
+	end
+
+	if health < oldHealth then
+		if hurtSound and not hurtSound.IsPlaying then
+			hurtSound.PlaybackSpeed = soundSpeeds[math_random(1, #soundSpeeds)]
+			pcall(function()
+				hurtSound:Play()
+			end)
+		end
+
+		local now = time_now()
+		local canReactWithCover =
+			not dead
+			and not reloading
+			and not enraging
+			and weaponAimed
+			and not coverActive
+			and currentState ~= State.Melee
+			and currentState ~= State.Reload
+			and currentState ~= State.Enraged
+			and (now - lastDamageTime) >= CONFIG.CoverDamageCooldown
+
+		if canReactWithCover then
+			lastDamageTime = now
+			enterCover()
+		end
+	end
+
+	oldHealth = health
+end)
+
+--// Start
+setState(State.Idle)
+updateAimAnimation()
+task_spawn(targetLoop)
+task_spawn(stateLoop)
